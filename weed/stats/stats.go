@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"sync/atomic"
 	"time"
 )
 
@@ -22,12 +23,15 @@ type Channels struct {
 	ReadRequests   chan *TimedValue
 	WriteRequests  chan *TimedValue
 	DeleteRequests chan *TimedValue
-	BytesIn        chan *TimedValue
-	BytesOut       chan *TimedValue
 }
 
 var (
 	Chan *Channels
+
+	// BytesIn and BytesOut run on every socket read and write, so they only
+	// add here; Start folds the totals into the counters once a second.
+	pendingBytesIn  atomic.Int64
+	pendingBytesOut atomic.Int64
 )
 
 func init() {
@@ -38,8 +42,6 @@ func init() {
 		ReadRequests:   make(chan *TimedValue, 100),
 		WriteRequests:  make(chan *TimedValue, 100),
 		DeleteRequests: make(chan *TimedValue, 100),
-		BytesIn:        make(chan *TimedValue, 100),
-		BytesOut:       make(chan *TimedValue, 100),
 	}
 }
 
@@ -81,13 +83,24 @@ func DeleteRequest() {
 	Chan.DeleteRequests <- NewTimedValue(time.Now(), 1)
 }
 func BytesIn(val int64) {
-	Chan.BytesIn <- NewTimedValue(time.Now(), val)
+	pendingBytesIn.Add(val)
 }
 func BytesOut(val int64) {
-	Chan.BytesOut <- NewTimedValue(time.Now(), val)
+	pendingBytesOut.Add(val)
+}
+
+func (ss *ServerStats) foldBytes(t time.Time) {
+	if val := pendingBytesIn.Swap(0); val != 0 {
+		ss.BytesIn.Add(NewTimedValue(t, val))
+	}
+	if val := pendingBytesOut.Swap(0); val != 0 {
+		ss.BytesOut.Add(NewTimedValue(t, val))
+	}
 }
 
 func (ss *ServerStats) Start() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case tv := <-Chan.Connections:
@@ -102,10 +115,8 @@ func (ss *ServerStats) Start() {
 			ss.WriteRequests.Add(tv)
 		case tv := <-Chan.DeleteRequests:
 			ss.DeleteRequests.Add(tv)
-		case tv := <-Chan.BytesIn:
-			ss.BytesIn.Add(tv)
-		case tv := <-Chan.BytesOut:
-			ss.BytesOut.Add(tv)
+		case t := <-ticker.C:
+			ss.foldBytes(t)
 		}
 	}
 }
